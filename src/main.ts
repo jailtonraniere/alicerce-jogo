@@ -7,7 +7,7 @@ import "@fontsource/ibm-plex-sans/600.css";
 import "./style.css";
 
 import { bus, CHARACTERS, EVENTO } from "./config";
-import { getTopRanking, saveScores, rankOf, flushPending, online, type SaveResult } from "./supabase";
+import { getTopRanking, saveScores, rankOf, iniciarReenvio, online, type SaveResult } from "./supabase";
 import { unlockAudio } from "./audioUnlock";
 import { MAP_FULL_AT } from "./util/stateMapData";
 import type { GameEngine } from "./engine";
@@ -368,10 +368,18 @@ bus.on("gameover", (result: GameResult) => {
 // ---- Ranking ----
 type Me = { nome: string; pontos: number };
 
+let rankingPedido = 0;
+
 async function refreshRanking(me: Me[] = []) {
+  const pedido = ++rankingPedido;
   const list = qs<HTMLOListElement>("#ranking-list");
   list.innerHTML = '<li class="empty">Carregando...</li>';
   const top = await getTopRanking(8);
+  if (pedido !== rankingPedido) return; // ja chegou um pedido mais novo
+  if (!top) {
+    list.innerHTML = '<li class="empty">Não foi possível carregar o ranking agora.</li>';
+    return;
+  }
   if (!top.length) {
     list.innerHTML = `<li class="empty">${
       online ? "Seja a primeira pessoa no ranking do evento." : "Ainda não há pontuações neste aparelho."
@@ -432,10 +440,10 @@ rankForm.addEventListener("submit", async (ev) => {
   const msg: Record<SaveResult, string> = {
     salvo: "Pontuação salva no ranking do evento.",
     local: "Pontuação salva neste aparelho.",
-    pendente: "Sem conexão agora. A pontuação fica guardada e sobe quando a internet voltar.",
+    pendente: "Sem conexão com o ranking agora. A pontuação ficou guardada neste aparelho e será enviada quando a conexão voltar.",
     recusado: "O ranking não aceitou esta pontuação.",
   };
-  rankSubmit.textContent = res === "recusado" ? "Não salvo" : "Salvo";
+  rankSubmit.textContent = res === "recusado" ? "Não salvo" : res === "pendente" ? "Guardado" : "Salvo";
   rankForm.classList.add("is-done");
   rankStatus.textContent = msg[res];
 
@@ -562,6 +570,5 @@ if (import.meta.env.PROD && "serviceWorker" in navigator) {
 setMode("single");
 applyPhoneLayout();
 renderChars();
-// pontuacoes que ficaram guardadas por falta de rede sobem agora ou quando a rede voltar
-void flushPending();
-window.addEventListener("online", () => void flushPending());
+// pontuacoes guardadas no aparelho sobem agora, quando a rede volta e a cada 30 s
+iniciarReenvio();
