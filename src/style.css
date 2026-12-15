@@ -420,6 +420,9 @@ body {
 #rank-form.is-done input {
   opacity: 0.6;
 }
+#rank-form input[aria-invalid="true"] {
+  border-color: var(--amber);
+}
 #rank-form button:disabled {
   opacity: 0.75;
   cursor: default;
@@ -465,8 +468,18 @@ body {
   font-size: 13px;
   padding: 4px 2px;
 }
+#ranking-list li {
+  gap: 10px;
+}
 #ranking-list li .who {
   color: var(--ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#ranking-list li .pts {
+  flex-shrink: 0;
 }
 #ranking-list li .org {
   color: var(--muted);

@@ -13,7 +13,8 @@ import { EVENTO } from "./config";
 //   o banco responde "ja existe" (409) para aquele id e nada se repete;
 // - se um lote for recusado, as linhas vao uma por uma, para uma invalida nao
 //   derrubar as validas;
-// - reenvio ao abrir o jogo, quando a rede volta e a cada 30 s enquanto houver fila.
+// - reenvio ao abrir o jogo, quando a rede volta e a cada 30 s enquanto houver fila;
+// - se o banco estiver recebendo envios demais (429), a pontuacao espera na fila.
 
 const url = import.meta.env.VITE_SUPABASE_URL;
 const anon = import.meta.env.VITE_SUPABASE_ANON_KEY;
@@ -50,7 +51,8 @@ const LS_PENDING = "alicerce_run_pendentes"; // fila de envio
 
 // salvo: gravado no Supabase | local: modo sem Supabase | pendente: guardado
 // no aparelho, sera reenviado | recusado: o banco nao aceitou (dados invalidos)
-export type SaveResult = "salvo" | "local" | "pendente" | "recusado";
+// | nome: o banco nao aceitou o nome (formato ou termo bloqueado); pode tentar outro
+export type SaveResult = "salvo" | "local" | "pendente" | "recusado" | "nome";
 
 type Pendente = RankingEntry & { id: string };
 
@@ -104,7 +106,8 @@ function lerFila(): Pendente[] {
 // (sem rede, prazo esgotado, servidor fora, projeto pausado) fica na fila.
 const RECUSA = new Set([400, 409, 413, 422]);
 let enviarId = true; // desligado se o banco ainda nao permitir gravar o id
-const resultados = new Map<string, "ok" | "recusado">();
+type Resposta = "ok" | "recusado" | "nome";
+const resultados = new Map<string, Resposta>();
 let fluxo: Promise<void> = Promise.resolve();
 
 function linha(e: Pendente) {
@@ -119,7 +122,7 @@ function linha(e: Pendente) {
   };
 }
 
-async function enviar(lote: Pendente[]): Promise<"ok" | "recusado" | "rede"> {
+async function enviar(lote: Pendente[]): Promise<Resposta | "rede"> {
   if (!client) return "rede";
   try {
     const { error, status } = await client.from("ranking").insert(lote.map(linha));
@@ -132,13 +135,15 @@ async function enviar(lote: Pendente[]): Promise<"ok" | "recusado" | "rede"> {
     }
     if (status === 409 && enviarId && lote.length === 1) return "ok"; // ja estava salvo
     console.warn("Ranking: envio nao aceito.", status, error.code, error.message);
-    return RECUSA.has(status) ? "recusado" : "rede";
+    if (!RECUSA.has(status)) return "rede";
+    // regras do nome no banco: ranking_nome_formato, ranking_nome_bloqueado
+    return /ranking_nome_/.test(error.message ?? "") ? "nome" : "recusado";
   } catch {
     return "rede";
   }
 }
 
-function concluir(lote: Pendente[], r: "ok" | "recusado") {
+function concluir(lote: Pendente[], r: Resposta) {
   const ids = new Set(lote.map((e) => e.id));
   ids.forEach((id) => resultados.set(id, r));
   writeList(LS_PENDING, lerFila().filter((e) => !ids.has(e.id)));
@@ -178,19 +183,20 @@ export function iniciarReenvio() {
   }, REENVIO_MS);
 }
 
-export async function saveScores(entries: RankingEntry[]): Promise<SaveResult> {
+// Um resultado para cada pontuacao, na mesma ordem.
+export async function saveScores(entries: RankingEntry[]): Promise<SaveResult[]> {
   if (!client) {
     writeList(LS_LOCAL, [...readList<RankingEntry>(LS_LOCAL), ...entries]);
-    return "local";
+    return entries.map(() => "local");
   }
   const novos: Pendente[] = entries.map((e) => ({ ...e, id: novoId() }));
   writeList(LS_PENDING, [...lerFila(), ...novos]);
   await flushPending();
-  const r = novos.map((e) => resultados.get(e.id));
-  novos.forEach((e) => resultados.delete(e.id));
-  if (r.includes("recusado")) return "recusado";
-  if (r.every((x) => x === "ok")) return "salvo";
-  return "pendente";
+  return novos.map((e) => {
+    const r = resultados.get(e.id);
+    resultados.delete(e.id);
+    return r === "ok" ? "salvo" : r ?? "pendente";
+  });
 }
 
 // null: nao foi possivel ler o ranking agora (sem rede, prazo, servidor fora).

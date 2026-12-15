@@ -300,7 +300,9 @@ const LS_RECORDE = "alicerce_run_recorde";
 const rankForm = qs<HTMLFormElement>("#rank-form");
 const rankSubmit = qs<HTMLButtonElement>("#rank-submit");
 const rankStatus = qs<HTMLElement>("#rank-status");
-let savedThisMatch = false;
+let savedThisMatch = false; // envio em andamento ou concluido nesta partida
+let salvoJogador = [false, false]; // pontuacao de cada jogador ja resolvida
+let meusNomes: { nome: string; pontos: number }[] = []; // destaque no ranking
 
 function lsGet(key: string) {
   try {
@@ -356,6 +358,12 @@ bus.on("gameover", (result: GameResult) => {
   qs<HTMLElement>('.rank-field[data-player="0"] span').textContent = duo ? "Jogador 1" : "Seu nome";
   n0.value = lsGet(LS_NOME) ?? "";
   n1.value = "";
+  salvoJogador = [false, false];
+  meusNomes = [];
+  for (const n of [n0, n1]) {
+    n.readOnly = false;
+    n.removeAttribute("aria-invalid");
+  }
   rankForm.classList.remove("is-done");
   rankSubmit.disabled = false;
   rankSubmit.textContent = "Salvar no ranking";
@@ -395,7 +403,7 @@ async function refreshRanking(me: Me[] = []) {
       marked.add(mine);
       li.classList.add("is-me");
     }
-    li.innerHTML = `<span class="who">${i + 1}. ${escapeHtml(e.nome)}</span><span class="pts">${e.pontos.toLocaleString("pt-BR")}</span>`;
+    li.innerHTML = `<span class="who">${i + 1}. <bdi>${escapeHtml(e.nome)}</bdi></span><span class="pts">${e.pontos.toLocaleString("pt-BR")}</span>`;
     list.appendChild(li);
   });
 }
@@ -406,8 +414,15 @@ function escapeHtml(s: string) {
   return d.innerHTML;
 }
 
+// Tira o que o banco recusa: caracteres de controle, os que invertem a ordem do
+// texto e os invisiveis (menos U+200D e os seletores U+FE0E/U+FE0F, que montam
+// emojis). Limite de 30 caracteres contado como o banco conta.
+const INVISIVEIS =
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180E\u200B\u200C\u200E\u200F\u202A-\u202E\u2060-\u206F\u3164\uFEFF\uFFA0]/g;
+
 function cleanName(v: FormDataEntryValue | null) {
-  return String(v ?? "").replace(/\s+/g, " ").trim().slice(0, 30);
+  const s = String(v ?? "").normalize("NFC").replace(INVISIVEIS, "").replace(/\s+/g, " ").trim();
+  return Array.from(s).slice(0, 30).join("").trim();
 }
 
 // ---- Salvar no ranking (so nome) ----
@@ -416,41 +431,93 @@ rankForm.addEventListener("submit", async (ev) => {
   if (!lastResult || !lastConfig || savedThisMatch) return;
   const r = lastResult;
   const cfg = lastConfig;
+  const duo = r.mode === "duo";
+  const campos = [qs<HTMLInputElement>('input[name="nome0"]'), qs<HTMLInputElement>('input[name="nome1"]')];
   const data = new FormData(rankForm);
-  const nome0 = cleanName(data.get("nome0"));
-  const nome1 = r.mode === "duo" ? cleanName(data.get("nome1")) : "";
-  if (!nome0 && !nome1) {
+  const nomes = [cleanName(data.get("nome0")), duo ? cleanName(data.get("nome1")) : ""];
+  const jogadores = [0, 1].filter((i) => nomes[i] && !salvoJogador[i]);
+  if (!jogadores.length) {
+    if (salvoJogador.some(Boolean)) {
+      rankSubmit.disabled = true;
+      rankForm.classList.add("is-done");
+      return;
+    }
     rankStatus.textContent = "Digite um nome para entrar no ranking.";
-    qs<HTMLInputElement>('input[name="nome0"]').focus();
+    campos[0].focus();
     return;
   }
 
-  const entries: RankingEntry[] = [];
-  const base = { evento: EVENTO, duracao_ms: r.duracaoMs };
-  if (nome0) entries.push({ ...base, nome: nome0, pontos: r.pontosP1, municipios: r.municipiosP1, personagem: cfg.characterP1.id });
-  if (nome1) entries.push({ ...base, nome: nome1, pontos: r.pontosP2, municipios: r.municipiosP2, personagem: cfg.characterP2.id });
+  const pontos = [r.pontosP1, r.pontosP2];
+  const municipios = [r.municipiosP1, r.municipiosP2];
+  const personagens = [cfg.characterP1.id, cfg.characterP2.id];
+  const entries: RankingEntry[] = jogadores.map((i) => ({
+    evento: EVENTO,
+    duracao_ms: r.duracaoMs,
+    nome: nomes[i],
+    pontos: pontos[i],
+    municipios: municipios[i],
+    personagem: personagens[i],
+  }));
 
   savedThisMatch = true;
   rankSubmit.disabled = true;
   rankSubmit.textContent = "Salvando...";
   (document.activeElement as HTMLElement | null)?.blur(); // fecha o teclado do celular
-  if (nome0) lsSet(LS_NOME, nome0);
 
   const res = await saveScores(entries);
-  const msg: Record<SaveResult, string> = {
+  if (lastResult !== r) return; // outra partida comecou enquanto salvava
+
+  const nomeRecusado = jogadores.filter((_, k) => res[k] === "nome");
+  jogadores.forEach((i, k) => {
+    campos[i].value = nomes[i];
+    if (res[k] === "nome") return;
+    salvoJogador[i] = true;
+    campos[i].readOnly = true;
+    campos[i].removeAttribute("aria-invalid");
+    if (i === 0) lsSet(LS_NOME, nomes[0]);
+    if (res[k] !== "recusado") meusNomes.push({ nome: nomes[i], pontos: pontos[i] });
+  });
+
+  // nome recusado pelo banco: os outros ja foram salvos; este pode tentar outro nome
+  if (nomeRecusado.length) {
+    savedThisMatch = false;
+    rankSubmit.disabled = false;
+    rankSubmit.textContent = "Salvar no ranking";
+    const quem = !duo
+      ? "Este nome não pode"
+      : nomeRecusado.length > 1
+        ? "Estes nomes não podem"
+        : `O nome do Jogador ${nomeRecusado[0] + 1} não pode`;
+    rankStatus.textContent = `${quem} entrar no ranking. Escolha outro.`;
+    const campo = campos[nomeRecusado[0]];
+    nomeRecusado.forEach((i) => campos[i].setAttribute("aria-invalid", "true"));
+    campo.focus();
+    campo.select();
+    return;
+  }
+
+  const final: SaveResult = res.includes("recusado")
+    ? "recusado"
+    : res.includes("pendente")
+      ? "pendente"
+      : res.includes("local")
+        ? "local"
+        : "salvo";
+  const msg: Record<Exclude<SaveResult, "nome">, string> = {
     salvo: "Pontuação salva no ranking do evento.",
     local: "Pontuação salva neste aparelho.",
-    pendente: "Sem conexão com o ranking agora. A pontuação ficou guardada neste aparelho e será enviada quando a conexão voltar.",
+    pendente: "O ranking não respondeu agora. A pontuação ficou guardada neste aparelho e será enviada automaticamente.",
     recusado: "O ranking não aceitou esta pontuação.",
   };
-  rankSubmit.textContent = res === "recusado" ? "Não salvo" : res === "pendente" ? "Guardado" : "Salvo";
+  rankSubmit.textContent = final === "recusado" ? "Não salvo" : final === "pendente" ? "Guardado" : "Salvo";
   rankForm.classList.add("is-done");
-  rankStatus.textContent = msg[res];
+  rankStatus.textContent = msg[final];
 
-  if (res === "salvo" || res === "local") {
+  if (final === "salvo" || final === "local") {
     const pos = await rankOf(entries[0].pontos);
-    if (pos) rankStatus.textContent += ` ${entries.length > 1 ? "Jogador 1" : "Você"} ficou em ${pos}º lugar.`;
-    void refreshRanking(entries.map((e) => ({ nome: e.nome, pontos: e.pontos })));
+    if (lastResult !== r) return;
+    if (pos) rankStatus.textContent += ` ${duo ? `Jogador ${jogadores[0] + 1}` : "Você"} ficou em ${pos}º lugar.`;
+    void refreshRanking(meusNomes);
   }
 });
 
